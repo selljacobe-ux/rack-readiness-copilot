@@ -45,8 +45,10 @@
   .chip.late { background: rgba(240, 97, 109, 0.15); color: var(--red); }
   .report { margin-top: 18px; border-top: 1px solid var(--line); padding-top: 14px; }
   .report h2 { font-size: 14px; margin: 0 0 10px; }
-  .report h3 { font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.6px; margin: 14px 0 6px; }
-  .report pre { white-space: pre-wrap; font: inherit; margin: 0; color: var(--text); }
+  .report h3 { font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.6px; margin: 16px 0 6px; }
+  .bullet { margin: 0 0 8px; }
+  .bullet strong { color: var(--teal); }
+  .report pre { white-space: pre-wrap; font: inherit; margin: 14px 0 0; padding: 12px; background: #0f151c; border: 1px solid var(--line); border-radius: 8px; }
   .report ul { margin: 0; padding-left: 18px; color: var(--muted); }
   .messages { height: 60vh; overflow-y: auto; display: flex; flex-direction: column; gap: 10px; padding-right: 4px; }
   .msg { max-width: 92%; padding: 9px 12px; border-radius: 10px; white-space: pre-wrap; }
@@ -127,6 +129,11 @@ function renderRacks(assessment) {
 
 function renderReport(report) {
   if (!report) return;
+
+  const bullets = (report.bullets || [])
+    .map((bullet) => '<p class="bullet"><strong>' + esc(bullet.label) + '</strong> ' + esc(bullet.text) + '</p>')
+    .join('');
+
   const exposures = (report.assessment.racks || [])
     .filter((rack) => rack.status !== 'ready')
     .map((rack) => {
@@ -138,7 +145,8 @@ function renderReport(report) {
     .join('');
 
   document.getElementById('report').innerHTML =
-    '<div class="report"><h2>Readiness report</h2><pre>' + esc(report.narrative || '') + '</pre>' +
+    '<div class="report"><h2>Readiness report</h2>' + bullets +
+    '<pre>' + esc(report.narrative || '') + '</pre>' +
     '<h3>Top exposures</h3><ul>' + (exposures || '<li>none</li>') + '</ul></div>';
 }
 

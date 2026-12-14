@@ -3,10 +3,10 @@ import { assess, supplierRisk } from './data.js';
 
 const MODEL = '@cf/meta/llama-3.3-70b-instruct-fp8-fast';
 
-// A durable, resumable readiness check: assess, score suppliers, write the
-// narrative, then persist the report back into the program's Durable Object.
-// Each step is retried and its result checkpointed, so a slow model call or a
-// restart mid-run does not throw the analysis away.
+// A durable, resumable readiness check: assess, score suppliers, get the exact
+// exposure numbers, write the escalation email, then persist the report back
+// into the program's Durable Object. Every step checkpoints, so a slow model
+// call or a restart mid-run does not throw the analysis away.
 export class ReadinessCheck extends WorkflowEntrypoint {
   async run(event, step) {
     const { programId, program, reportId } = event.payload;
@@ -15,10 +15,13 @@ export class ReadinessCheck extends WorkflowEntrypoint {
 
     const suppliers = await step.do('score-suppliers', async () => supplierRisk(program, assessment));
 
+    // The three summary bullets are facts, not prose, so code writes them.
+    const bullets = await step.do('write-bullets', async () => buildBullets(assessment));
+
     const exposure = await step.do('build-escalation', async () => worstSupplierExposure(assessment, suppliers));
 
-    const narrative = await step.do(
-      'write-summary',
+    const email = await step.do(
+      'write-escalation',
       { retries: { limit: 2, delay: '5 seconds', backoff: 'exponential' }, timeout: '2 minutes' },
       async () => {
         const result = await this.env.AI.run(MODEL, {
@@ -26,11 +29,11 @@ export class ReadinessCheck extends WorkflowEntrypoint {
             {
               role: 'system',
               content:
-                'You write terse, factual supply readiness summaries for infrastructure program managers. You use only the data you are given: a part belongs only to the supplier it is listed under, a rack keeps the status it is given, and every quantity comes from the escalation block verbatim. No filler, no adjectives, no offers to help.',
+                'You write short, factual supplier escalation emails for infrastructure program managers. You use only the figures in the escalation block you are given, verbatim. You never total anything, never add a rack, a part or a quantity that is not in the block, and never use filler or adjectives.',
             },
-            { role: 'user', content: buildPrompt(program, assessment, suppliers, exposure) },
+            { role: 'user', content: buildPrompt(program, exposure) },
           ],
-          max_tokens: 900,
+          max_tokens: 700,
         });
         return String(result.response || '').trim();
       },
@@ -42,8 +45,9 @@ export class ReadinessCheck extends WorkflowEntrypoint {
       generated: new Date().toISOString(),
       assessment,
       suppliers,
+      bullets,
       exposure,
-      narrative,
+      narrative: email,
     };
 
     await step.do('store-report', async () => {
@@ -60,9 +64,43 @@ export class ReadinessCheck extends WorkflowEntrypoint {
   }
 }
 
-// Everything the escalation email is allowed to say, computed here rather than
-// by the model: per part totals, the racks behind each total, and the earliest
-// date a new order could land.
+function buildBullets(assessment) {
+  const racks = (status) => assessment.racks.filter((rack) => rack.status === status);
+
+  const onTrack = racks('ready')
+    .map((rack) => rack.id)
+    .join(', ');
+
+  const atRisk = racks('at_risk')
+    .map((rack) => {
+      const parts = rack.lines
+        .filter((line) => line.status !== 'ready')
+        .map((line) => `${line.part}, ${line.eta || 'no eta'}`)
+        .join('; ');
+      return `${rack.id} (${parts})`;
+    })
+    .join('; ');
+
+  const decision = racks('late')
+    .map((rack) => {
+      const parts = rack.lines
+        .filter((line) => line.status === 'late')
+        .map((line) => `${line.part}, ${line.shortfall} short, ${line.eta || 'no eta'}`)
+        .join('; ');
+      return `${rack.id} (${parts})`;
+    })
+    .join('; ');
+
+  return [
+    { label: 'On track:', text: onTrack || 'nothing' },
+    { label: 'At risk:', text: atRisk || 'nothing' },
+    { label: 'Decision needed:', text: decision || 'nothing' },
+  ];
+}
+
+// Everything the escalation email may say, computed here rather than by the
+// model: per part totals, the racks behind each total, the parts already in
+// transit, and the earliest date a new order could land.
 function worstSupplierExposure(assessment, suppliers) {
   const worst = suppliers[0];
   if (!worst) return null;
@@ -79,12 +117,17 @@ function worstSupplierExposure(assessment, suppliers) {
         description: line.description,
         short_total: 0,
         earliest_eta: line.eta,
-        lines: [],
+        short_lines: [],
+        transit_lines: [],
       };
 
       entry.short_total += line.shortfall;
       if (line.eta && (!entry.earliest_eta || line.eta > entry.earliest_eta)) entry.earliest_eta = line.eta;
-      entry.lines.push({ rack: rack.id, due: rack.due_date, short: line.shortfall, status: line.status, eta: line.eta });
+
+      const row = { rack: rack.id, due: rack.due_date, short: line.shortfall, eta: line.eta };
+      if (line.shortfall > 0) entry.short_lines.push(row);
+      else entry.transit_lines.push(row);
+
       byPart.set(line.part, entry);
     }
   }
@@ -92,61 +135,39 @@ function worstSupplierExposure(assessment, suppliers) {
   return { supplier: worst.name, risk_score: worst.risk_score, parts: [...byPart.values()] };
 }
 
-function buildPrompt(program, assessment, suppliers, exposure) {
-  const racks = assessment.racks
-    .map((rack) => {
-      const lines = rack.lines
-        .map((line) => {
-          const position = line.shortfall > 0 ? `${line.shortfall} of ${line.need} short` : 'covered';
-          const eta = line.eta ? `, earliest ${line.eta}` : '';
-          return `${line.part} (supplier: ${line.supplier}) ${position}${eta}, ${line.status}`;
-        })
-        .join('; ');
-      return `${rack.id} | ${rack.site} | due ${rack.due_date} | STATUS ${rack.status} | ${lines}`;
+function buildPrompt(program, exposure) {
+  if (!exposure) return `Program: ${program.name}. No supplier exposure to escalate. Reply with the single line: nothing to escalate.`;
+
+  const block = exposure.parts
+    .map((part) => {
+      const shortText = part.short_lines
+        .map((line) => `${line.rack} (${line.short} short, due ${line.due})`)
+        .join(', ');
+      const transitText = part.transit_lines.map((line) => `${line.rack} (due ${line.due})`).join(', ');
+
+      return [
+        `Part ${part.part} (${part.description}):`,
+        `  short ${part.short_total}${shortText ? ' across ' + shortText : ' - none short'}`,
+        transitText ? `  already in transit for ${transitText}, date unconfirmed` : null,
+        `  earliest a new order could land: ${part.earliest_eta || 'unknown'}`,
+      ]
+        .filter(Boolean)
+        .join('\n');
     })
     .join('\n');
 
-  const supplierLines = suppliers
-    .map(
-      (s) =>
-        `${s.name} | supplies ${s.parts.join(', ')} | OTD ${s.otd_pct}% | avg slip ${s.avg_slip_days}d | late lines ${s.late_lines} | at risk lines ${s.at_risk_lines} | racks affected ${s.racks_affected} | risk ${s.risk_score}`,
-    )
-    .join('\n');
-
-  const exposureBlock = !exposure
-    ? 'none'
-    : [
-        `Supplier: ${exposure.supplier} (risk score ${exposure.risk_score})`,
-        ...exposure.parts.map((part) => {
-          const rackText = part.lines
-            .map((line) => `${line.rack} (${line.short > 0 ? line.short + ' short' : 'in transit'}, due ${line.due})`)
-            .join(', ');
-          return `- ${part.part}: ${part.short_total} short in total, on ${rackText}; earliest availability ${part.earliest_eta || 'unknown'}`;
-        }),
-      ].join('\n');
-
   return [
-    `Program: ${program.name}. As of ${assessment.asOf}.`,
-    `Totals: ${assessment.summary.racks} racks, ${assessment.summary.ready} ready, ${assessment.summary.at_risk} at risk, ${assessment.summary.late} late.`,
+    `Program: ${program.name}. Supplier: ${exposure.supplier}.`,
     '',
-    'Racks:',
-    racks,
+    'Escalation block. These are the only facts you may use:',
+    block,
     '',
-    'Suppliers:',
-    supplierLines,
-    '',
-    'Escalation block (the only facts the email may use):',
-    exposureBlock,
-    '',
-    'Write exactly this, nothing else:',
-    '- "On track:" and only the rack IDs whose STATUS is ready.',
-    '- "At risk:" and only the racks whose STATUS is at_risk, each with the part and its date.',
-    '- "Decision needed:" and only the racks whose STATUS is late, each with the part, the short quantity and its earliest date.',
-    'One line per bullet, no wrapping, no numbering, no labels like "Part 1".',
-    '',
-    'Then one blank line, then an email to the supplier named in the escalation block: the first line is "Subject: " followed by a subject of eight words or fewer. Then five lines or fewer: each part with its total short quantity and the racks and due dates behind it, then one line asking for a committed ship date per short part. End with "Thanks,".',
-    'Every quantity, rack and date in the email comes from the escalation block verbatim. Do not add a rack, a part or a quantity that is not in it, and do not total anything yourself.',
-    '',
-    'Under 220 words total.',
+    'Write the email:',
+    '- Line 1: "Subject: " and a subject of eight words or fewer naming the supplier and the parts.',
+    '- Then one line per part: the part, its total short quantity, the racks behind that total with their due dates, and the earliest it could land.',
+    '- For a part that also has units in transit, say which rack those are for and that the date needs confirming, on its own line.',
+    '- Then one line asking for a committed ship date per short part.',
+    '- Then "Thanks,".',
+    'Use the quantities, racks and dates exactly as written in the block. Do not total anything, do not round, do not add a rack or a part. No greeting, no closing paragraph, nothing after "Thanks,". 140 words at most.',
   ].join('\n');
 }
