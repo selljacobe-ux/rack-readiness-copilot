@@ -24,7 +24,7 @@ export class ReadinessCheck extends WorkflowEntrypoint {
             {
               role: 'system',
               content:
-                'You write terse, factual supply readiness summaries for infrastructure program managers. Use only the data given. No filler, no adjectives, no offers to help.',
+                'You write terse, factual supply readiness summaries for infrastructure program managers. You use only the data you are given. A part belongs only to the supplier it is listed under, and a rack keeps the status it is given. No filler, no adjectives, no offers to help.',
             },
             { role: 'user', content: buildPrompt(program, assessment, suppliers) },
           ],
@@ -58,18 +58,26 @@ export class ReadinessCheck extends WorkflowEntrypoint {
 }
 
 function buildPrompt(program, assessment, suppliers) {
+  // Every short or at-risk material line, with the supplier it actually comes
+  // from, so the model cannot attribute a part to the wrong supplier.
   const racks = assessment.racks
     .map((rack) => {
       const lines = rack.lines
-        .filter((line) => line.status !== 'ready')
-        .map((line) => `${line.part} ${line.shortfall > 0 ? line.shortfall + ' short' : 'in transit'}, earliest ${line.eta}, ${line.status}`)
+        .map((line) => {
+          const position = line.shortfall > 0 ? `${line.shortfall} of ${line.need} short` : 'covered';
+          const eta = line.eta ? `, earliest ${line.eta}` : '';
+          return `${line.part} (supplier: ${line.supplier}) ${position}${eta}, ${line.status}`;
+        })
         .join('; ');
-      return `${rack.id} | ${rack.site} | due ${rack.due_date} | ${rack.status}${lines ? ' | ' + lines : ''}`;
+      return `${rack.id} | ${rack.site} | due ${rack.due_date} | STATUS ${rack.status} | ${lines}`;
     })
     .join('\n');
 
   const supplierLines = suppliers
-    .map((s) => `${s.name} | OTD ${s.otd_pct}% | avg slip ${s.avg_slip_days}d | late ${s.late_lines} | at risk ${s.at_risk_lines} | racks ${s.racks_affected} | risk ${s.risk_score}`)
+    .map(
+      (s) =>
+        `${s.name} | supplies ${s.parts.join(', ')} | OTD ${s.otd_pct}% | avg slip ${s.avg_slip_days}d | late lines ${s.late_lines} | at risk lines ${s.at_risk_lines} | racks affected ${s.racks_affected} | risk ${s.risk_score}`,
+    )
     .join('\n');
 
   return [
@@ -82,9 +90,16 @@ function buildPrompt(program, assessment, suppliers) {
     'Suppliers:',
     supplierLines,
     '',
-    'Write:',
-    '1. Three bullets: what is on track, what is at risk, what needs a decision this week. Name racks, parts and dates.',
-    '2. A six-line escalation email to the worst supplier, asking for committed ship dates on the specific short parts.',
-    'Under 200 words total. No greeting or sign-off beyond "Thanks,".',
+    'Write exactly two parts.',
+    '',
+    'Part 1, three bullets, one line each:',
+    '- "On track:" followed only by racks whose STATUS is ready.',
+    '- "At risk:" followed only by racks whose STATUS is at_risk, naming the part that puts them there and its earliest date.',
+    '- "Decision needed:" followed only by racks whose STATUS is late, naming the part, the short quantity and the earliest date.',
+    'Copy each status exactly as given. Never move a rack from one bullet to another. No wrapping onto a second line.',
+    '',
+    'Part 2, an email of six lines or fewer to the single supplier with the highest risk score. Name only the parts listed under that supplier in the supplier block, with the short quantity per part, the racks affected and their due dates, and ask for a committed ship date for each short part. Mention no other supplier and no part that supplier does not supply.',
+    '',
+    'Under 220 words total. Start the email with "Subject:" on its own line and end it with "Thanks,".',
   ].join('\n');
 }

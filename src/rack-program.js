@@ -104,18 +104,28 @@ export class RackProgram {
   }
 
   systemPrompt(program, assessment, suppliers) {
-    const shortLines = assessment.racks
+    const exposureLines = assessment.racks
       .flatMap((rack) =>
         rack.lines
           .filter((line) => line.shortfall > 0 || line.status === 'at_risk')
           .map((line) =>
-            [`${rack.id} (due ${rack.due_date})`, line.part, line.supplier, `${line.shortfall} short`, line.eta ? `earliest ${line.eta}` : 'in transit', line.status].join(' | '),
+            [
+              `${rack.id} (due ${rack.due_date}, status ${rack.status})`,
+              line.part,
+              `supplier ${line.supplier}`,
+              line.shortfall > 0 ? `${line.shortfall} of ${line.need} short` : 'in transit',
+              line.eta ? `earliest ${line.eta}` : 'no eta',
+              line.status,
+            ].join(' | '),
           ),
       )
       .join('\n');
 
     const supplierLines = suppliers
-      .map((s) => `${s.name} | OTD ${s.otd_pct}% | avg slip ${s.avg_slip_days}d | late lines ${s.late_lines} | risk ${s.risk_score}`)
+      .map(
+        (s) =>
+          `${s.name} | supplies ${s.parts.join(', ')} | OTD ${s.otd_pct}% | avg slip ${s.avg_slip_days}d | late lines ${s.late_lines} | risk ${s.risk_score}`,
+      )
       .join('\n');
 
     return [
@@ -126,15 +136,19 @@ export class RackProgram {
       `Racks: ${assessment.summary.racks} total, ${assessment.summary.ready} ready, ${assessment.summary.at_risk} at risk, ${assessment.summary.late} late.`,
       '',
       'Exposures:',
-      shortLines || 'none',
+      exposureLines || 'none',
       '',
       'Suppliers:',
       supplierLines || 'none',
       '',
       'Rules:',
       '- Use only the racks, parts, suppliers, dates and day counts in this state. Never invent a part, supplier or date.',
-      '- Be concrete and short: cite rack IDs, part numbers, dates and day counts. Three to five sentences unless asked for a report.',
-      '- If the user asks for a fresh readiness check, a full analysis or an escalation draft, say what you are doing and end the reply with ' + RUN_CHECK + ' on its own line.',
+      '- A part belongs only to the supplier named beside it. Never attribute one supplier part to another supplier.',
+      '- Report every rack status exactly as given: ready, at risk or late.',
+      '- Be concrete and short: cite rack IDs, part numbers, dates and day counts. Three to five sentences unless a report is asked for.',
+      '- If the user asks for a fresh readiness check, a full analysis or an escalation draft, say what you are doing and end the reply with ' +
+        RUN_CHECK +
+        ' on its own line.',
     ].join('\n');
   }
 
