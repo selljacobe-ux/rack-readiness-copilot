@@ -104,21 +104,26 @@ export class RackProgram {
   }
 
   systemPrompt(program, assessment, suppliers) {
-    const exposureLines = assessment.racks
-      .flatMap((rack) =>
-        rack.lines
-          .filter((line) => line.shortfall > 0 || line.status === 'at_risk')
-          .map((line) =>
-            [
-              `${rack.id} (due ${rack.due_date}, status ${rack.status})`,
-              line.part,
-              `supplier ${line.supplier}`,
-              line.shortfall > 0 ? `${line.shortfall} of ${line.need} short` : 'in transit',
-              line.eta ? `earliest ${line.eta}` : 'no eta',
-              line.status,
-            ].join(' | '),
-          ),
-      )
+    // Each rack lists its risk parts worst first, so the model leads with the
+    // part that actually carries the risk instead of whichever it reads first.
+    const rackLines = assessment.racks
+      .map((rack) => {
+        const risk = rack.lines.filter((line) => line.status !== 'ready');
+        const detail = risk.length
+          ? [...risk]
+              .sort((a, b) => b.shortfall - a.shortfall)
+              .map((line) => {
+                if (line.shortfall > 0) {
+                  return `${line.part} (supplier: ${line.supplier}) ${line.shortfall} of ${line.need} SHORT, nothing covering it, earliest ${line.eta}`;
+                }
+                const late = line.slip_days > 0 ? `, ${line.slip_days} days past the rack due date` : '';
+                return `${line.part} (supplier: ${line.supplier}) IN TRANSIT, due to arrive ${line.eta}${late}`;
+              })
+              .join('; ')
+          : 'all material ready';
+
+        return `${rack.id} | ${rack.site} | due ${rack.due_date} | status ${rack.status} | ${detail}`;
+      })
       .join('\n');
 
     const supplierLines = suppliers
@@ -135,8 +140,8 @@ export class RackProgram {
       `As of: ${assessment.asOf}`,
       `Racks: ${assessment.summary.racks} total, ${assessment.summary.ready} ready, ${assessment.summary.at_risk} at risk, ${assessment.summary.late} late.`,
       '',
-      'Exposures:',
-      exposureLines || 'none',
+      'Racks, risk parts worst first:',
+      rackLines,
       '',
       'Suppliers:',
       supplierLines || 'none',
@@ -145,6 +150,8 @@ export class RackProgram {
       '- Use only the racks, parts, suppliers, dates and day counts in this state. Never invent a part, supplier or date.',
       '- A part belongs only to the supplier named beside it. Never attribute one supplier part to another supplier.',
       '- Report every rack status exactly as given: ready, at risk or late.',
+      '- For a rack that is at risk or late, name the part listed first for that rack, the one with the largest shortfall, and say whether it is SHORT or IN TRANSIT.',
+      '- Never give a part that arrives before the rack due date as the reason a rack is at risk. A rack is at risk because a part has to be ordered, or arrives after the due date.',
       '- Be concrete and short: cite rack IDs, part numbers, dates and day counts. Three to five sentences unless a report is asked for.',
       '- If the user asks for a fresh readiness check, a full analysis or an escalation draft, say what you are doing and end the reply with ' +
         RUN_CHECK +
