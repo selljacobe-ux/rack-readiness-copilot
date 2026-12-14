@@ -1,0 +1,20 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "rack-readiness-copilot",
+  "main": "src/index.js",
+  "compatibility_date": "2025-09-01",
+  "assets": {
+    "directory": "./public",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application"
+  },
+  "ai": { "binding": "AI" },
+  "durable_objects": {
+    "bindings": [{ "name": "RACK_PROGRAM", "class_name": "RackProgram" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["RackProgram"] }],
+  "workflows": [
+    { "name": "readiness-check", "class_name": "ReadinessCheck", "binding": "READINESS_CHECK" }
+  ],
+  "observability": { "enabled": true }
+}

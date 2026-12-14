@@ -1,0 +1,224 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Rack Readiness Copilot</title>
+<style>
+  :root {
+    --bg: #0d1117;
+    --panel: #151b23;
+    --line: #232c38;
+    --text: #e6edf3;
+    --muted: #8b98a8;
+    --teal: #35d0c0;
+    --amber: #e3b341;
+    --red: #f0616d;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font: 14px/1.5 -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif;
+  }
+  header {
+    display: flex; align-items: baseline; justify-content: space-between;
+    gap: 16px; padding: 16px 20px; border-bottom: 1px solid var(--line);
+  }
+  .brand { font-weight: 600; letter-spacing: 0.2px; display: flex; align-items: center; gap: 8px; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--teal); }
+  .program { color: var(--muted); font-size: 13px; }
+  main { display: grid; grid-template-columns: minmax(0, 1.1fr) minmax(0, 0.9fr); gap: 16px; padding: 16px 20px 24px; }
+  @media (max-width: 900px) { main { grid-template-columns: 1fr; } }
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 16px; }
+  .kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin-bottom: 16px; }
+  .kpi { border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; }
+  .kpi span { display: block; color: var(--muted); font-size: 12px; }
+  .kpi strong { font-size: 20px; font-variant-numeric: tabular-nums; }
+  table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+  th, td { text-align: left; padding: 8px 6px; border-bottom: 1px solid var(--line); font-size: 13px; }
+  th { color: var(--muted); font-weight: 500; }
+  .chip { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 600; }
+  .chip.ready { background: rgba(53, 208, 192, 0.15); color: var(--teal); }
+  .chip.at_risk { background: rgba(227, 179, 65, 0.15); color: var(--amber); }
+  .chip.late { background: rgba(240, 97, 109, 0.15); color: var(--red); }
+  .report { margin-top: 18px; border-top: 1px solid var(--line); padding-top: 14px; }
+  .report h2 { font-size: 14px; margin: 0 0 10px; }
+  .report h3 { font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.6px; margin: 14px 0 6px; }
+  .report pre { white-space: pre-wrap; font: inherit; margin: 0; color: var(--text); }
+  .report ul { margin: 0; padding-left: 18px; color: var(--muted); }
+  .messages { height: 60vh; overflow-y: auto; display: flex; flex-direction: column; gap: 10px; padding-right: 4px; }
+  .msg { max-width: 92%; padding: 9px 12px; border-radius: 10px; white-space: pre-wrap; }
+  .msg.user { align-self: flex-end; background: rgba(53, 208, 192, 0.14); }
+  .msg.assistant { align-self: flex-start; background: #1b232d; border: 1px solid var(--line); }
+  form { display: flex; gap: 8px; margin-top: 12px; }
+  input {
+    flex: 1; background: #0f151c; border: 1px solid var(--line); color: var(--text);
+    border-radius: 8px; padding: 10px 12px; font: inherit;
+  }
+  input:focus { outline: 1px solid var(--teal); }
+  button {
+    background: var(--teal); color: #06231f; border: 0; border-radius: 8px;
+    padding: 10px 14px; font: inherit; font-weight: 600; cursor: pointer;
+  }
+  button:disabled { opacity: 0.5; cursor: default; }
+  button.ghost { background: transparent; color: var(--teal); border: 1px solid var(--line); margin-top: 10px; }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand"><span class="dot"></span> Rack Readiness Copilot</div>
+  <div class="program" id="program"></div>
+</header>
+<main>
+  <section class="panel">
+    <div class="kpis" id="kpis"></div>
+    <div id="racks"></div>
+    <div id="report"></div>
+  </section>
+  <section class="panel">
+    <div class="messages" id="messages"></div>
+    <form id="composer">
+      <input id="input" placeholder="Ask about a rack, a part or a supplier" autocomplete="off" />
+      <button id="send" type="submit">Send</button>
+    </form>
+    <button class="ghost" id="runCheck" type="button">Run readiness check</button>
+  </section>
+</main>
+<script>
+const esc = (value) =>
+  String(value).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+
+const label = (status) => ({ ready: 'Ready', at_risk: 'At risk', late: 'Late' }[status] || status);
+
+let busy = false;
+
+function addMessage(role, text) {
+  const div = document.createElement('div');
+  div.className = 'msg ' + role;
+  div.textContent = text;
+  const box = document.getElementById('messages');
+  box.appendChild(div);
+  box.scrollTop = box.scrollHeight;
+}
+
+function renderKpis(assessment) {
+  const s = assessment.summary;
+  const cells = [['Racks', s.racks], ['Ready', s.ready], ['At risk', s.at_risk], ['Late', s.late]];
+  document.getElementById('kpis').innerHTML = cells
+    .map(([name, value]) => '<div class="kpi"><span>' + name + '</span><strong>' + value + '</strong></div>')
+    .join('');
+}
+
+function renderRacks(assessment) {
+  const rows = assessment.racks
+    .map((rack) => {
+      return (
+        '<tr><td>' + esc(rack.id) + '</td><td>' + esc(rack.site) + '</td><td>' + esc(rack.due_date) + '</td>' +
+        '<td><span class="chip ' + rack.status + '">' + label(rack.status) + '</span></td>' +
+        '<td>' + (rack.slip_days ? rack.slip_days + 'd' : '') + '</td></tr>'
+      );
+    })
+    .join('');
+  document.getElementById('racks').innerHTML =
+    '<table><thead><tr><th>Rack</th><th>Site</th><th>Due</th><th>Status</th><th>Slip</th></tr></thead><tbody>' + rows + '</tbody></table>';
+}
+
+function renderReport(report) {
+  if (!report) return;
+  const exposures = (report.assessment.racks || [])
+    .filter((rack) => rack.status !== 'ready')
+    .map((rack) => {
+      const line = rack.lines.filter((l) => l.status !== 'ready')[0];
+      const detail = line ? ' - ' + esc(line.part) + (line.shortfall > 0 ? ' ' + line.shortfall + ' short, earliest ' + esc(line.eta) : ' in transit') : '';
+      return '<li>' + esc(rack.id) + ' (due ' + esc(rack.due_date) + ')' + detail + '</li>';
+    })
+    .slice(0, 5)
+    .join('');
+
+  document.getElementById('report').innerHTML =
+    '<div class="report"><h2>Readiness report</h2><pre>' + esc(report.narrative || '') + '</pre>' +
+    '<h3>Top exposures</h3><ul>' + (exposures || '<li>none</li>') + '</ul></div>';
+}
+
+async function poll(checkId) {
+  for (let attempt = 0; attempt < 40; attempt += 1) {
+    const res = await fetch('/api/check-status?id=' + encodeURIComponent(checkId)).then((r) => r.json());
+    if (res.status === 'complete') {
+      renderReport(res.report);
+      addMessage('assistant', 'Readiness check finished. Report is on the left.');
+      return;
+    }
+    if (res.status === 'errored' || res.status === 'terminated') {
+      addMessage('assistant', 'The readiness check did not finish: ' + (res.error || 'unknown error'));
+      return;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+  }
+  addMessage('assistant', 'Still running. Refresh in a minute and the report will be there.');
+}
+
+async function load() {
+  const state = await fetch('/api/state').then((r) => r.json());
+  if (state.error) {
+    addMessage('assistant', 'Could not load the program: ' + state.error);
+    return;
+  }
+  document.getElementById('program').textContent = state.program.name + ' - as of ' + state.assessment.asOf;
+  renderKpis(state.assessment);
+  renderRacks(state.assessment);
+  document.getElementById('messages').innerHTML = '';
+  (state.messages || []).forEach((entry) => addMessage(entry.role, entry.content));
+  if (!state.messages || state.messages.length === 0) {
+    addMessage('assistant', 'Ask me about a rack, a part or a supplier. I can run a readiness check and draft the supplier escalation.');
+  }
+  renderReport(state.report);
+}
+
+document.getElementById('composer').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const input = document.getElementById('input');
+  const text = input.value.trim();
+  if (!text || busy) return;
+  input.value = '';
+  addMessage('user', text);
+  busy = true;
+  try {
+    const res = await fetch('/api/chat', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ message: text }),
+    }).then((r) => r.json());
+
+    if (res.error) {
+      addMessage('assistant', 'Something went wrong: ' + res.error);
+    } else {
+      addMessage('assistant', res.reply || '(empty reply)');
+      if (res.check) {
+        addMessage('assistant', 'Running a fresh readiness check...');
+        await poll(res.check.checkId);
+      }
+    }
+  } finally {
+    busy = false;
+  }
+});
+
+document.getElementById('runCheck').addEventListener('click', async () => {
+  if (busy) return;
+  busy = true;
+  addMessage('assistant', 'Running a fresh readiness check...');
+  try {
+    const res = await fetch('/api/check', { method: 'POST' }).then((r) => r.json());
+    if (res.error) addMessage('assistant', 'Could not start the check: ' + res.error);
+    else await poll(res.checkId);
+  } finally {
+    busy = false;
+  }
+});
+
+load();
+</script>
+</body>
+</html>
