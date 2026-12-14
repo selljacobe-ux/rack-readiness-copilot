@@ -15,6 +15,8 @@ export class ReadinessCheck extends WorkflowEntrypoint {
 
     const suppliers = await step.do('score-suppliers', async () => supplierRisk(program, assessment));
 
+    const exposure = await step.do('build-escalation', async () => worstSupplierExposure(assessment, suppliers));
+
     const narrative = await step.do(
       'write-summary',
       { retries: { limit: 2, delay: '5 seconds', backoff: 'exponential' }, timeout: '2 minutes' },
@@ -24,9 +26,9 @@ export class ReadinessCheck extends WorkflowEntrypoint {
             {
               role: 'system',
               content:
-                'You write terse, factual supply readiness summaries for infrastructure program managers. You use only the data you are given. A part belongs only to the supplier it is listed under, and a rack keeps the status it is given. No filler, no adjectives, no offers to help.',
+                'You write terse, factual supply readiness summaries for infrastructure program managers. You use only the data you are given: a part belongs only to the supplier it is listed under, a rack keeps the status it is given, and every quantity comes from the escalation block verbatim. No filler, no adjectives, no offers to help.',
             },
-            { role: 'user', content: buildPrompt(program, assessment, suppliers) },
+            { role: 'user', content: buildPrompt(program, assessment, suppliers, exposure) },
           ],
           max_tokens: 900,
         });
@@ -40,6 +42,7 @@ export class ReadinessCheck extends WorkflowEntrypoint {
       generated: new Date().toISOString(),
       assessment,
       suppliers,
+      exposure,
       narrative,
     };
 
@@ -57,9 +60,39 @@ export class ReadinessCheck extends WorkflowEntrypoint {
   }
 }
 
-function buildPrompt(program, assessment, suppliers) {
-  // Every short or at-risk material line, with the supplier it actually comes
-  // from, so the model cannot attribute a part to the wrong supplier.
+// Everything the escalation email is allowed to say, computed here rather than
+// by the model: per part totals, the racks behind each total, and the earliest
+// date a new order could land.
+function worstSupplierExposure(assessment, suppliers) {
+  const worst = suppliers[0];
+  if (!worst) return null;
+
+  const byPart = new Map();
+
+  for (const rack of assessment.racks) {
+    for (const line of rack.lines) {
+      if (line.supplier !== worst.name) continue;
+      if (line.status === 'ready') continue;
+
+      const entry = byPart.get(line.part) || {
+        part: line.part,
+        description: line.description,
+        short_total: 0,
+        earliest_eta: line.eta,
+        lines: [],
+      };
+
+      entry.short_total += line.shortfall;
+      if (line.eta && (!entry.earliest_eta || line.eta > entry.earliest_eta)) entry.earliest_eta = line.eta;
+      entry.lines.push({ rack: rack.id, due: rack.due_date, short: line.shortfall, status: line.status, eta: line.eta });
+      byPart.set(line.part, entry);
+    }
+  }
+
+  return { supplier: worst.name, risk_score: worst.risk_score, parts: [...byPart.values()] };
+}
+
+function buildPrompt(program, assessment, suppliers, exposure) {
   const racks = assessment.racks
     .map((rack) => {
       const lines = rack.lines
@@ -80,9 +113,21 @@ function buildPrompt(program, assessment, suppliers) {
     )
     .join('\n');
 
+  const exposureBlock = !exposure
+    ? 'none'
+    : [
+        `Supplier: ${exposure.supplier} (risk score ${exposure.risk_score})`,
+        ...exposure.parts.map((part) => {
+          const rackText = part.lines
+            .map((line) => `${line.rack} (${line.short > 0 ? line.short + ' short' : 'in transit'}, due ${line.due})`)
+            .join(', ');
+          return `- ${part.part}: ${part.short_total} short in total, on ${rackText}; earliest availability ${part.earliest_eta || 'unknown'}`;
+        }),
+      ].join('\n');
+
   return [
     `Program: ${program.name}. As of ${assessment.asOf}.`,
-    `Totals: ${assessment.summary.racks} racks, ${assessment.summary.ready} ready, ${assessment.summary.at_risk} at risk, ${assessment.summary.late} late, ${assessment.summary.parts_short} material lines short.`,
+    `Totals: ${assessment.summary.racks} racks, ${assessment.summary.ready} ready, ${assessment.summary.at_risk} at risk, ${assessment.summary.late} late.`,
     '',
     'Racks:',
     racks,
@@ -90,16 +135,18 @@ function buildPrompt(program, assessment, suppliers) {
     'Suppliers:',
     supplierLines,
     '',
-    'Write exactly two parts.',
+    'Escalation block (the only facts the email may use):',
+    exposureBlock,
     '',
-    'Part 1, three bullets, one line each:',
-    '- "On track:" followed only by racks whose STATUS is ready.',
-    '- "At risk:" followed only by racks whose STATUS is at_risk, naming the part that puts them there and its earliest date.',
-    '- "Decision needed:" followed only by racks whose STATUS is late, naming the part, the short quantity and the earliest date.',
-    'Copy each status exactly as given. Never move a rack from one bullet to another. No wrapping onto a second line.',
+    'Write exactly this, nothing else:',
+    '- "On track:" and only the rack IDs whose STATUS is ready.',
+    '- "At risk:" and only the racks whose STATUS is at_risk, each with the part and its date.',
+    '- "Decision needed:" and only the racks whose STATUS is late, each with the part, the short quantity and its earliest date.',
+    'One line per bullet, no wrapping, no numbering, no labels like "Part 1".',
     '',
-    'Part 2, an email of six lines or fewer to the single supplier with the highest risk score. Name only the parts listed under that supplier in the supplier block, with the short quantity per part, the racks affected and their due dates, and ask for a committed ship date for each short part. Mention no other supplier and no part that supplier does not supply.',
+    'Then one blank line, then an email to the supplier named in the escalation block: the first line is "Subject: " followed by a subject of eight words or fewer. Then five lines or fewer: each part with its total short quantity and the racks and due dates behind it, then one line asking for a committed ship date per short part. End with "Thanks,".',
+    'Every quantity, rack and date in the email comes from the escalation block verbatim. Do not add a rack, a part or a quantity that is not in it, and do not total anything yourself.',
     '',
-    'Under 220 words total. Start the email with "Subject:" on its own line and end it with "Thanks,".',
+    'Under 220 words total.',
   ].join('\n');
 }

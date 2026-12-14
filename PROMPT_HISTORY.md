@@ -26,6 +26,14 @@ The assignment asks for prompt history when AI-assisted coding is used. This pro
 8. "Write the README so a reviewer can map each of the four required components to a file, run it locally, and deploy it. Also write this prompt history file and keep it updated as the build continues."
    - This file.
 
+9. First live run, escalation bug: the email told Meridian Compute about CDU-42 and PSU-3K, which are Northline Thermal and Halvard parts. The code had never told the model which supplier makes which part, so it guessed by adjacency.
+   - "Give every material line its supplier in both prompts, state that a part belongs only to the supplier named beside it, and pin each rack to the status it is given rather than letting it drift into another bullet."
+   - Fixed, redeployed, checked. The second run named only Meridian's own parts and held the three bullets correctly.
+
+10. Second live run, numbers bug: the email said "8 GPU-TRAY-L10 short ... affecting" all six racks, including racks that were fully ready, and it quoted a single line's quantity as the total. A program manager would have caught it in ten seconds.
+    - "Stop letting the model total anything. Compute the per-part shortfall totals, the racks behind each total, and the earliest availability in code, hand them to the model as the only facts the email may use, and forbid it from adding a rack or a quantity outside that block. Also drop the stray 'Part 1' / 'Subject:' labelling and make the subject line carry text."
+    - Added `worstSupplierExposure()` and a fifth workflow step, `build-escalation`, and rewrote the report brief around that block.
+
 ## Notes on what the model was not allowed to decide
 
-The readiness calculation, the allocation order and the status thresholds are code, reviewed line by line, not model output. The model writes prose only, from a digest it is given, under instructions not to introduce parts, suppliers or dates that are not in that digest.
+The readiness calculation, the allocation order, the status thresholds and now every quantity in the escalation are code, reviewed line by line, not model output. The model writes prose only, from a digest it is given, under instructions not to introduce parts, suppliers, racks, dates or totals that are not in that digest.
